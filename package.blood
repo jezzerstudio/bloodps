@@ -1,0 +1,6 @@
+Package {
+    name: "bloodps"
+    version: "0.1.0"
+    entry: "bloodps.main"
+    ffi: Ffi {}
+}

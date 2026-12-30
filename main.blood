@@ -1,0 +1,474 @@
+namespace bloodps
+
+// bloodps: a tiny procs clone written in Blood (pre-alpha 0.0.28).
+// Lists processes from /proc with PID, PPID, UID, lifetime-average
+// %CPU, %MEM, RSS, and command line. Linux only.
+
+pub struct Proc {
+    pid: u64,
+    ppid: u64,
+    uid: u64,
+    cpu_ticks: u64,
+    start_ticks: u64,
+    rss_kb: u64,
+    state: str,
+    name: str,
+    cmd: str,
+}
+
+pub fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+pub fn parse_u64_prefix(text: str) -> u64 {
+    let bytes: [u8] = text
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() && is_digit(bytes[i]) {
+        n = n * 10u64 + (bytes[i] - 48u8).to_u64()
+        i += 1u64
+    }
+    n
+}
+
+// "4043.23" -> 404323 (centiseconds; also clock ticks at USER_HZ=100).
+pub fn parse_centi(text: str) -> u64 {
+    let bytes: [u8] = text
+    let whole: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() && is_digit(bytes[i]) {
+        whole = whole * 10u64 + (bytes[i] - 48u8).to_u64()
+        i += 1u64
+    }
+    let frac: u64 = 0u64
+    if i < bytes.len() && bytes[i] == 46u8 {
+        i += 1u64
+        let digits: u64 = 0u64
+        while i < bytes.len() && is_digit(bytes[i]) && digits < 2u64 {
+            frac = frac * 10u64 + (bytes[i] - 48u8).to_u64()
+            digits += 1u64
+            i += 1u64
+        }
+        while digits < 2u64 { frac = frac * 10u64; digits += 1u64 }
+    }
+    whole * 100u64 + frac
+}
+
+pub fn split_ws(text: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let bytes: [u8] = text
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8) {
+            i += 1u64
+        }
+        if i >= bytes.len() { break }
+        let start = i
+        while i < bytes.len() && bytes[i] != 32u8 && bytes[i] != 9u8 && bytes[i] != 10u8 {
+            i += 1u64
+        }
+        fields.push(text[start..i].clone())
+    }
+    fields
+}
+
+// Parse one /proc/<pid>/stat line. comm may contain spaces and parens,
+// so it is taken between the first '(' and the last ')'.
+pub fn parse_stat(text: str) -> Proc {
+    let bytes: [u8] = text
+    let open: i64 = -1i64
+    let close: i64 = -1i64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 40u8 && open < 0i64 { open = i.to_i64() }
+        if bytes[i] == 41u8 { close = i.to_i64() }
+        i += 1u64
+    }
+    let proc = Proc {
+        pid: 0u64, ppid: 0u64, uid: 0u64, cpu_ticks: 0u64,
+        start_ticks: 0u64, rss_kb: 0u64, state: "?", name: "", cmd: "",
+    }
+    if open < 0i64 || close <= open { return proc }
+    proc.pid = parse_u64_prefix(text)
+    proc.name = text[open.to_u64() + 1u64..close.to_u64()].clone()
+    let rest = text[close.to_u64() + 1u64..text.len()].clone()
+    let fields = split_ws(rest)
+    if fields.len() > 0u64 { proc.state = fields[0].clone() }
+    if fields.len() > 1u64 { proc.ppid = parse_u64_prefix(fields[1]) }
+    if fields.len() > 12u64 {
+        proc.cpu_ticks = parse_u64_prefix(fields[11]) + parse_u64_prefix(fields[12])
+    }
+    if fields.len() > 19u64 { proc.start_ticks = parse_u64_prefix(fields[19]) }
+    proc
+}
+
+// Fill uid and rss_kb from /proc/<pid>/status text.
+pub fn apply_status(mut proc: Proc, text: str) {
+    let lines = text.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1u64
+        if line.starts_with("Uid:") {
+            let fields = split_ws(line)
+            if fields.len() > 1u64 { proc.uid = parse_u64_prefix(fields[1]) }
+        } else if line.starts_with("VmRSS:") {
+            let fields = split_ws(line)
+            if fields.len() > 1u64 { proc.rss_kb = parse_u64_prefix(fields[1]) }
+        }
+    }
+}
+
+// /proc/<pid>/cmdline is NUL-separated; render space-separated.
+pub fn clean_cmdline(data: [u8], fallback: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < data.len() {
+        if data[i] == 0u8 { out.push_byte(32u8) } else { out.push_byte(data[i]) }
+        i += 1u64
+    }
+    let text = out.to_str() ?? ""
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        let wrapped = std.bytes.Bytes.new()
+        wrapped.push_str("[")
+        wrapped.push_str(fallback)
+        wrapped.push_str("]")
+        return wrapped.to_str() ?? ""
+    }
+    trimmed.clone()
+}
+
+pub fn pct_tenths(part: u64, whole: u64) -> u64 {
+    if whole == 0u64 { return 0u64 }
+    part * 1000u64 / whole
+}
+
+// Lifetime-average CPU: cpu time over wall time since process start.
+pub fn cpu_pct_tenths(proc: Proc, uptime_ticks: u64) -> u64 {
+    if uptime_ticks <= proc.start_ticks { return 0u64 }
+    pct_tenths(proc.cpu_ticks, uptime_ticks - proc.start_ticks)
+}
+
+pub fn format_tenths(tenths: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(tenths / 10u64)
+    out.push_str(".")
+    out.push_u64(tenths % 10u64)
+    out.to_str() ?? ""
+}
+
+pub fn human_kb(kb: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if kb < 1024u64 {
+        out.push_u64(kb)
+        out.push_str(" KiB")
+        return out.to_str() ?? ""
+    }
+    let units: Vec<str> = ["MiB", "GiB", "TiB"]
+    let value = kb
+    let unit: u64 = 0u64
+    while value >= 1024u64 && unit < 3u64 {
+        value = value / 1024u64
+        unit += 1u64
+    }
+    let divisor: u64 = 1u64
+    let i: u64 = 0u64
+    while i < unit { divisor = divisor * 1024u64; i += 1u64 }
+    let tenths = (kb * 10u64 + divisor / 2u64) / divisor
+    out.push_u64(tenths / 10u64)
+    out.push_str(".")
+    out.push_u64(tenths % 10u64)
+    out.push_str(" ")
+    out.push_str(units[unit - 1u64])
+    out.to_str() ?? ""
+}
+
+pub fn pad_left(text: str, width: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = text.len()
+    while i < width { out.push_str(" "); i += 1u64 }
+    out.push_str(text)
+    out.to_str() ?? ""
+}
+
+pub fn pad_right(text: str, width: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    let i = text.len()
+    while i < width { out.push_str(" "); i += 1u64 }
+    out.to_str() ?? ""
+}
+
+pub fn num_str(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(n)
+    out.to_str() ?? ""
+}
+
+pub fn is_numeric_name(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if !is_digit(bytes[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub struct System {
+    uptime_ticks: u64,
+    mem_total_kb: u64,
+}
+
+pub fn read_system() -> System needs { std.sys.Fs } {
+    let system = System { uptime_ticks: 0u64, mem_total_kb: 0u64 }
+    let uptime: Option<str> = try std.sys.Fs.read_text("/proc/uptime")
+    if uptime is .Some(text) {
+        let fields = split_ws(text)
+        if fields.len() > 0u64 { system.uptime_ticks = parse_centi(fields[0]) }
+    }
+    let meminfo: Option<str> = try std.sys.Fs.read_text("/proc/meminfo")
+    if meminfo is .Some(text) {
+        let lines = text.lines()
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let line = lines[i].clone()
+            i += 1u64
+            if line.starts_with("MemTotal:") {
+                let fields = split_ws(line)
+                if fields.len() > 1u64 { system.mem_total_kb = parse_u64_prefix(fields[1]) }
+            }
+        }
+    }
+    system
+}
+
+pub fn read_procs() -> Vec<Proc> needs { std.sys.Fs } {
+    let procs: Vec<Proc> = []
+    let list_result = try std.sys.Fs.list("/proc")
+    if list_result is .Err(_) { return procs }
+    let list = list_result.ok() ?? []
+    for e in list {
+        if !is_numeric_name(e.name) { continue }
+        let base = std.path.join("/proc", e.name)
+        let stat_result: Option<str> = try std.sys.Fs.read_text(std.path.join(base, "stat"))
+        if stat_result is .None { continue }
+        let proc = parse_stat(stat_result ?? "")
+        if proc.pid == 0u64 { continue }
+        let status_result: Option<str> = try std.sys.Fs.read_text(std.path.join(base, "status"))
+        if status_result is .Some(text) { apply_status(mut proc, text) }
+        let cmd_result = try std.sys.Fs.read(std.path.join(base, "cmdline"))
+        if cmd_result is .Ok(bytes) {
+            proc.cmd = clean_cmdline(bytes, proc.name)
+        } else {
+            proc.cmd = clean_cmdline(b"", proc.name)
+        }
+        procs.push(move proc)
+    }
+    procs
+}
+
+pub fn sort_procs(mut procs: Vec<Proc>, sort_by: str, system: System) {
+    procs.sort_by(|a, b| {
+        if sort_by == "mem" {
+            if a.rss_kb > b.rss_kb { Ordering.Less }
+            else if a.rss_kb < b.rss_kb { Ordering.Greater }
+            else { Ordering.Equal }
+        } else if sort_by == "pid" {
+            if a.pid < b.pid { Ordering.Less }
+            else if a.pid > b.pid { Ordering.Greater }
+            else { Ordering.Equal }
+        } else {
+            let ac = cpu_pct_tenths(a, system.uptime_ticks)
+            let bc = cpu_pct_tenths(b, system.uptime_ticks)
+            if ac > bc { Ordering.Less }
+            else if ac < bc { Ordering.Greater }
+            else if a.rss_kb > b.rss_kb { Ordering.Less }
+            else if a.rss_kb < b.rss_kb { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+    })
+}
+
+pub fn render_row(proc: Proc, system: System, indent: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pad_left(num_str(proc.pid), 7u64))
+    out.push_str(pad_left(num_str(proc.ppid), 7u64))
+    out.push_str(pad_left(num_str(proc.uid), 7u64))
+    out.push_str(pad_left(format_tenths(cpu_pct_tenths(proc, system.uptime_ticks)), 7u64))
+    out.push_str(pad_left(format_tenths(pct_tenths(proc.rss_kb, system.mem_total_kb)), 7u64))
+    out.push_str(pad_left(human_kb(proc.rss_kb), 11u64))
+    out.push_str(" ")
+    out.push_str(proc.state)
+    out.push_str(" ")
+    let i: u64 = 0u64
+    while i < indent { out.push_str("  "); i += 1u64 }
+    out.push_str(proc.cmd)
+    out.push_str("\n")
+    out.to_str() ?? ""
+}
+
+pub fn contains_pid(procs: Vec<Proc>, pid: u64) -> bool {
+    let i: u64 = 0u64
+    while i < procs.len() {
+        if procs[i].pid == pid { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn render_tree(procs: Vec<Proc>, system: System, parent: u64, depth: u64, mut out: std.bytes.Bytes) {
+    if depth > 64u64 { return }
+    let i: u64 = 0u64
+    while i < procs.len() {
+        let proc = procs[i]
+        i += 1u64
+        let is_root = proc.ppid == 0u64 || !contains_pid(procs, proc.ppid)
+        if (depth == 0u64 && is_root) || (depth > 0u64 && proc.ppid == parent) {
+            out.push_str(render_row(proc, system, depth))
+            render_tree(procs, system, proc.pid, depth + 1u64, mut out)
+        }
+    }
+}
+
+pub fn parse_num(text: str) -> i64 {
+    let bytes: [u8] = text
+    if bytes.len() == 0u64 { return -1i64 }
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if !is_digit(bytes[i]) { return -1i64 }
+        n = n * 10u64 + (bytes[i] - 48u8).to_u64()
+        if n > 1000000u64 { return -1i64 }
+        i += 1u64
+    }
+    n.to_i64()
+}
+
+pub fn usage() -> str {
+    "bloodps 0.1.0 -- a tiny procs clone written in Blood\nusage: bloodps [OPTIONS] [KEYWORD]\n  --sort KEY    cpu (default), mem, or pid\n  --tree        indent children under their parent (pid order)\n  -n N          show at most N processes (0 = all, default)\n  -h, --help    this help\n  -V, --version version\nKEYWORD filters command lines (case-insensitive substring).\n%CPU is a lifetime average (cpu time / wall time since start,\nassuming USER_HZ=100), not an instantaneous sample. Linux /proc only.\n"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let sort_by = "cpu"
+        let tree = false
+        let limit: u64 = 0u64
+        let keyword = ""
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            let a = args[ai].clone()
+            ai += 1u64
+            if a == "--help" || a == "-h" {
+                std.sys.Stdio.write_out(usage())?
+                return
+            } else if a == "--version" || a == "-V" {
+                std.sys.Stdio.write_out("bloodps 0.1.0 (Blood 0.0.28)\n")?
+                return
+            } else if a == "--tree" {
+                tree = true
+            } else if a == "--sort" || a == "-n" {
+                if ai >= args.len() {
+                    std.sys.Stdio.eprintln("bloodps: ${a} needs a value")
+                    std.os.exit(2u8)
+                }
+                let v = args[ai].clone()
+                ai += 1u64
+                if a == "--sort" {
+                    sort_by = v
+                } else {
+                    let n = parse_num(v)
+                    if n < 0i64 {
+                        std.sys.Stdio.eprintln("bloodps: invalid number ${v}")
+                        std.os.exit(2u8)
+                    }
+                    limit = n.to_u64()
+                }
+            } else if a.starts_with("--sort=") {
+                sort_by = a[7u64..a.len()].clone()
+            } else if a.starts_with("-") && a.len() > 1u64 {
+                std.sys.Stdio.eprintln("bloodps: unknown flag ${a} (try --help)")
+                std.os.exit(2u8)
+            } else if keyword.len() == 0u64 {
+                keyword = a
+            } else {
+                std.sys.Stdio.eprintln("bloodps: only one KEYWORD allowed")
+                std.os.exit(2u8)
+            }
+        }
+        if sort_by != "cpu" && sort_by != "mem" && sort_by != "pid" {
+            std.sys.Stdio.eprintln("bloodps: --sort must be cpu, mem, or pid")
+            std.os.exit(2u8)
+        }
+        let system = read_system()
+        let procs = read_procs()
+        if keyword.len() > 0u64 {
+            let needle = std.text.ascii_lower_str(keyword)
+            let filtered: Vec<Proc> = []
+            let i: u64 = 0u64
+            while i < procs.len() {
+                let hay = std.text.ascii_lower_str(procs[i].cmd)
+                if hay.contains(needle) {
+                    filtered.push(procs[i].clone())
+                }
+                i += 1u64
+            }
+            procs = filtered
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("    PID   PPID    UID   %CPU   %MEM        RSS S COMMAND\n")
+        if tree {
+            sort_procs(mut procs, "pid", system)
+            render_tree(procs, system, 0u64, 0u64, mut out)
+        } else {
+            sort_procs(mut procs, sort_by, system)
+            let shown: u64 = 0u64
+            let i: u64 = 0u64
+            while i < procs.len() {
+                if limit > 0u64 && shown >= limit { break }
+                out.push_str(render_row(procs[i], system, 0u64))
+                shown += 1u64
+                i += 1u64
+            }
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+}
+
+test "parse stat with spaces in comm" {
+    let proc = parse_stat("1234 (my (weird) proc) S 100 1234 1234 0 -1 4194304 100 0 0 0 50 25 0 0 20 0 1 0 9999 1000000 200")
+    assert proc.pid == 1234u64
+    assert proc.name == "my (weird) proc"
+    assert proc.state == "S"
+    assert proc.ppid == 100u64
+    assert proc.cpu_ticks == 75u64
+    assert proc.start_ticks == 9999u64
+}
+
+test "status, cmdline, and percentages" {
+    let proc = parse_stat("7 (init) S 0 7 7 0 -1 0 0 0 0 0 10 10 0 0 20 0 1 0 100 0 0")
+    apply_status(mut proc, "Name:\tinit\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t  2048 kB\n")
+    assert proc.uid == 1000u64
+    assert proc.rss_kb == 2048u64
+    assert clean_cmdline(b"ls\x00-la\x00", "ls") == "ls -la"
+    assert clean_cmdline(b"", "kthread") == "[kthread]"
+    assert parse_centi("4043.23") == 404323u64
+    assert parse_centi("12.5") == 1250u64
+    assert cpu_pct_tenths(proc, 1100u64) == 20u64
+    assert format_tenths(20u64) == "2.0"
+    assert human_kb(2048u64) == "2.0 MiB"
+}
+
+test "sorting by cpu and mem" {
+    let system = System { uptime_ticks: 10000u64, mem_total_kb: 1000000u64 }
+    let procs: Vec<Proc> = []
+    procs.push(Proc { pid: 1u64, ppid: 0u64, uid: 0u64, cpu_ticks: 10u64, start_ticks: 0u64, rss_kb: 9000u64, state: "S", name: "a", cmd: "a" })
+    procs.push(Proc { pid: 2u64, ppid: 1u64, uid: 0u64, cpu_ticks: 5000u64, start_ticks: 0u64, rss_kb: 100u64, state: "R", name: "b", cmd: "b" })
+    sort_procs(mut procs, "cpu", system)
+    assert procs[0].pid == 2u64
+    sort_procs(mut procs, "mem", system)
+    assert procs[0].pid == 1u64
+    sort_procs(mut procs, "pid", system)
+    assert procs[0].pid == 1u64
+}
